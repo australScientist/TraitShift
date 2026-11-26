@@ -31,39 +31,56 @@
 #' @export
 plant_shift <- function(comm, samples, target, alpha, shape = c("step", "ramp"),
                         after = NULL, currency = c("abundance", "biomass"), sizes = NULL) {
-  shape <- match.arg(shape)
+  shape    <- match.arg(shape)
   currency <- match.arg(currency)
   check_columns(comm, c("sample", "taxon", "abundance"), "comm")
   check_columns(target, c("taxon", "abundance"), "target")
-  if (shape == "step" && is.null(after)) stop("`after` is needed for a step.", call. = FALSE)
-  if (currency == "biomass" && is.null(sizes)) stop("`sizes` is needed for biomass.", call. = FALSE)
-
-  dates <- sort(unique(samples$date[samples$sample %in% comm$sample]))
-  a <- samples %>%
-    dplyr::filter(.data$sample %in% comm$sample) %>%
-    dplyr::transmute(.data$sample,
-                     alpha_s = if (shape == "step") dplyr::if_else(.data$date > after, alpha, 0)
-                               else alpha * (match(.data$date, dates) - 1) / (length(dates) - 1))
-
-  size_of <- function(x) {
-    if (currency == "abundance") return(dplyr::mutate(x, size = 1))
-    dplyr::left_join(x, dplyr::select(sizes, "taxon", "size"), by = "taxon")
+  if (shape == "step" && is.null(after)) {
+    stop("`after` is needed for a step.", call. = FALSE)
   }
-  tgt <- size_of(target) %>%
-    dplyr::transmute(.data$taxon, q_target = .data$abundance * .data$size) %>%
-    dplyr::mutate(q_target = .data$q_target / sum(.data$q_target))
+  if (currency == "biomass" && is.null(sizes)) {
+    stop("`sizes` is needed for biomass.", call. = FALSE)
+  }
+
+  # How much of the target each sample receives (its own alpha)
+  dates <- sort(unique(samples$date[samples$sample %in% comm$sample]))
+  alpha_of_sample <- samples %>%
+    filter(sample %in% comm$sample) %>%
+    transmute(
+      sample,
+      alpha_s = if (shape == "step") {
+        if_else(date > after, alpha, 0)                               # 0 before, alpha after
+      } else {
+        alpha * (match(date, dates) - 1) / (length(dates) - 1)        # 0 at the first date, alpha at the last
+      })
+
+  # Size of each taxon in the mixing currency: 1 for abundance, its size for biomass
+  add_size <- function(x) {
+    if (currency == "abundance") {
+      return(mutate(x, size = 1))
+    }
+    left_join(x, select(sizes, taxon, size), by = "taxon")
+  }
+
+  # Target composition as proportions in the mixing currency
+  target_props <- target %>%
+    add_size() %>%
+    transmute(taxon, q_target = abundance * size) %>%
+    mutate(q_target = q_target / sum(q_target))
+
+  all_taxa <- union(unique(comm$taxon), target_props$taxon)
 
   comm %>%
-    tidyr::complete(.data$sample, taxon = union(unique(comm$taxon), tgt$taxon),
-                    fill = list(abundance = 0)) %>%
-    size_of() %>%
-    dplyr::group_by(.data$sample) %>%
-    dplyr::mutate(q = .data$abundance * .data$size / sum(.data$abundance * .data$size)) %>%
-    dplyr::ungroup() %>%
-    dplyr::left_join(a, by = "sample") %>%
-    dplyr::left_join(tgt, by = "taxon") %>%
-    dplyr::mutate(q_target = dplyr::coalesce(.data$q_target, 0),
-                  q = (1 - .data$alpha_s) * .data$q + .data$alpha_s * .data$q_target,
-                  abundance = .data$q / .data$size) %>%
-    dplyr::select("sample", "taxon", "abundance")
+    complete(sample, taxon = all_taxa, fill = list(abundance = 0)) %>%  # every taxon in every sample
+    add_size() %>%
+    # background composition as proportions in the mixing currency
+    group_by(sample) %>%
+    mutate(q = abundance * size / sum(abundance * size)) %>%
+    ungroup() %>%
+    left_join(alpha_of_sample, by = "sample") %>%
+    left_join(target_props, by = "taxon") %>%
+    mutate(q_target  = coalesce(q_target, 0),
+           q         = (1 - alpha_s) * q + alpha_s * q_target,          # the mixture
+           abundance = q / size) %>%                                    # back to abundance
+    select(sample, taxon, abundance)
 }

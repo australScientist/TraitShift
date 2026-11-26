@@ -6,7 +6,7 @@
 #' @return Tibble with `scenario`, `frac_dates` and `n_loc`.
 #' @export
 default_scenarios <- function() {
-  tibble::tribble(
+  tribble(
     ~scenario,               ~frac_dates, ~n_loc,
     "all data",              1,           NA,
     "2/3 dates",             2 / 3,       NA,
@@ -15,6 +15,15 @@ default_scenarios <- function() {
     "3 locations",           1,           3,
     "1 location",            1,           1,
     "1 location, 1/2 dates", 1 / 2,       1)
+}
+
+# Run the break search on the samples `rows` for every descriptor, and stack the results
+# (one row per descriptor). Used by the thinning and the bootstrap.
+search_all_descriptors <- function(D2_list, dates, rows, n_perm, min_seg = NULL) {
+  D2_list %>%
+    imap(\(D2, name) break_search(D2[rows, rows], dates[rows], n_perm, min_seg) %>%
+           mutate(descriptor = name)) %>%
+    list_rbind()
 }
 
 #' How does detection depend on sampling effort?
@@ -46,37 +55,45 @@ default_scenarios <- function() {
 #' @export
 sampling_power <- function(d, samples, window, scenarios = default_scenarios(),
                            n_reps = 150, n_perm = 99, locations = NULL, dates_pool = NULL) {
-  d <- as_dist_list(d)
-  s <- align_samples(d[[1]], samples)
-  D2 <- purrr::map(d, squared)
-  locations <- locations %||% unique(s$location)
-  dates_pool <- dates_pool %||% sort(unique(s$date))
-  window <- as.Date(window)
+  d       <- as_dist_list(d)
+  samples <- align_samples(d[[1]], samples)
+  D2_list <- map(d, squared)
 
-  one_rep <- function(frac_dates, n_loc) {
-    keep_dates <- sample(dates_pool, round(frac_dates * length(dates_pool)))
-    keep_loc <- if (is.na(n_loc)) unique(s$location) else sample(locations, n_loc)
-    i <- which(s$date %in% keep_dates & s$location %in% keep_loc)
-    if (dplyr::n_distinct(s$date[i]) < 4) return(NULL)
-    purrr::imap_dfr(D2, ~ break_search(.x[i, i], s$date[i], n_perm) %>%
-                      dplyr::mutate(descriptor = .y))
+  locations  <- locations %||% unique(samples$location)
+  dates_pool <- dates_pool %||% sort(unique(samples$date))
+  window     <- as.Date(window)
+
+  # One thinned replicate: draw the dates and the locations to keep, then search for the break
+  # in every descriptor with the same samples
+  one_replicate <- function(frac_dates, n_loc) {
+    kept_dates     <- sample(dates_pool, round(frac_dates * length(dates_pool)))
+    kept_locations <- if (is.na(n_loc)) unique(samples$location) else sample(locations, n_loc)
+    rows <- which(samples$date %in% kept_dates & samples$location %in% kept_locations)
+    if (n_distinct(samples$date[rows]) < 4) {
+      return(NULL)                                    # too few dates left to search
+    }
+    search_all_descriptors(D2_list, samples$date, rows, n_perm)
   }
 
-  reps <- scenarios %>%
-    dplyr::mutate(reps = dplyr::if_else(.data$scenario == "all data", 1, n_reps)) %>%
-    tidyr::uncount(.data$reps, .id = "rep") %>%
-    dplyr::mutate(res = purrr::map2(.data$frac_dates, .data$n_loc, one_rep)) %>%
-    tidyr::unnest("res")
+  replicates <- scenarios %>%
+    mutate(reps = if_else(scenario == "all data", 1, n_reps)) %>%   # full data: one run
+    uncount(reps, .id = "rep", .remove = FALSE) %>%              # keep `reps`, as before
+    mutate(result = map2(frac_dates, n_loc, one_replicate)) %>%
+    unnest(result)
 
-  summary <- reps %>%
-    dplyr::mutate(sig = .data$p < 0.05,
-                  hit = .data$sig & .data$first_post > window[1] & .data$last_pre < window[2]) %>%
-    dplyr::group_by(.data$scenario, .data$descriptor) %>%
-    dplyr::summarise(n_reps = dplyr::n(), detection = mean(.data$hit),
-                     any_significant = mean(.data$sig), .groups = "drop") %>%
-    dplyr::mutate(scenario = factor(.data$scenario, levels = scenarios$scenario)) %>%
-    dplyr::arrange(.data$scenario, .data$descriptor)
-  list(summary = summary, replicates = reps)
+  # A detection is a significant break whose interval (last_pre, first_post) overlaps the window
+  summary <- replicates %>%
+    mutate(significant = p < 0.05,
+           detected    = significant & first_post > window[1] & last_pre < window[2]) %>%
+    group_by(scenario, descriptor) %>%
+    summarise(n_reps          = n(),
+              detection       = mean(detected),
+              any_significant = mean(significant),
+              .groups = "drop") %>%
+    mutate(scenario = factor(scenario, levels = scenarios$scenario)) %>%
+    arrange(scenario, descriptor)
+
+  list(summary = summary, replicates = replicates)
 }
 
 #' How certain is the date of the break?
@@ -97,52 +114,74 @@ sampling_power <- function(d, samples, window, scenarios = default_scenarios(),
 #'   Chapman & Hall.
 #' @export
 break_uncertainty <- function(d, samples, n_boot = 999, locations = NULL, min_seg = 3) {
-  d <- as_dist_list(d)
-  s <- align_samples(d[[1]], samples)
-  D2 <- purrr::map(d, squared)
-  locations <- locations %||% unique(s$location)
-  lt <- which(s$location %in% locations)
+  d       <- as_dist_list(d)
+  samples <- align_samples(d[[1]], samples)
+  D2_list <- map(d, squared)
 
-  boot <- purrr::map_dfr(seq_len(n_boot), function(b) {
-    locs <- sample(locations, replace = TRUE)
-    i <- unlist(purrr::map(locs, ~ which(s$location == .x)))
-    purrr::imap_dfr(D2, ~ break_search(.x[i, i], s$date[i], 0, min_seg) %>%
-                      dplyr::mutate(descriptor = .y))
-  })
+  locations    <- locations %||% unique(samples$location)
+  rows_in_locs <- which(samples$location %in% locations)
+
+  # Bootstrap ------------------------------------------------------------------------------------
+  # Each resample draws locations with replacement; a location drawn twice enters twice.
+  one_bootstrap <- function(b) {
+    drawn <- sample(locations, replace = TRUE)
+    rows  <- unlist(map(drawn, \(loc) which(samples$location == loc)))
+    search_all_descriptors(D2_list, samples$date, rows, n_perm = 0, min_seg = min_seg)
+  }
+  boot <- map(seq_len(n_boot), one_bootstrap) %>%
+    list_rbind()
+
+  # How often each break was chosen, from the most to the least frequent
   freq <- boot %>%
-    dplyr::count(.data$descriptor, .data$last_pre, .data$first_post) %>%
-    dplyr::group_by(.data$descriptor) %>%
-    dplyr::mutate(prop = .data$n / sum(.data$n)) %>%
-    dplyr::arrange(.data$descriptor, dplyr::desc(.data$prop)) %>%
-    dplyr::mutate(cum = cumsum(.data$prop)) %>%
-    dplyr::ungroup()
-  boot_summary <- freq %>%
-    dplyr::group_by(.data$descriptor) %>%
-    dplyr::summarise(modal_last_pre = dplyr::first(.data$last_pre),
-                     modal_first_post = dplyr::first(.data$first_post),
-                     prop_modal = dplyr::first(.data$prop),
-                     set95_from = min(.data$last_pre[seq_len(which(.data$cum >= 0.95)[1])]),
-                     set95_to = max(.data$first_post[seq_len(which(.data$cum >= 0.95)[1])]),
-                     .groups = "drop")
+    count(descriptor, last_pre, first_post) %>%
+    group_by(descriptor) %>%
+    mutate(prop = n / sum(n)) %>%
+    arrange(descriptor, desc(prop)) %>%
+    mutate(cum = cumsum(prop)) %>%
+    ungroup()
 
-  dates <- sort(unique(s$date[lt]))
-  full <- purrr::imap_dfr(D2, ~ break_search(.x[lt, lt], s$date[lt], 0, min_seg) %>%
-                            dplyr::mutate(descriptor = .y)) %>%
-    dplyr::select("descriptor", full_last_pre = "last_pre")
-  jack <- purrr::map_dfr(dates, function(dd) {
-    i <- lt[s$date[lt] != dd]
-    purrr::imap_dfr(D2, ~ break_search(.x[i, i], s$date[i], 0, min_seg) %>%
-                      dplyr::mutate(descriptor = .y)) %>%
-      dplyr::mutate(dropped = dd)
-  }) %>%
-    dplyr::left_join(full, by = "descriptor") %>%
-    dplyr::mutate(expected = as.Date(purrr::map2_dbl(.data$dropped, .data$full_last_pre,
-                                                      ~ max(dates[dates != .x & dates <= .y]))),
-                  same_break = .data$last_pre == .data$expected)
+  # Most frequent break, and the range of dates spanned by the most frequent breaks that
+  # together cover 95% of the resamples
+  boot_summary <- freq %>%
+    group_by(descriptor) %>%
+    summarise(modal_last_pre   = first(last_pre),
+              modal_first_post = first(first_post),
+              prop_modal       = first(prop),
+              set95_from       = min(last_pre[seq_len(which(cum >= 0.95)[1])]),
+              set95_to         = max(first_post[seq_len(which(cum >= 0.95)[1])]),
+              .groups = "drop")
+
+  # Jackknife of dates -----------------------------------------------------------------------------
+  # Drop one date at a time and check whether the break still separates the same dates. When the
+  # dropped date is the last one before the break, the "same" break moves to the previous date.
+  dates <- sort(unique(samples$date[rows_in_locs]))
+
+  full_break <- search_all_descriptors(D2_list, samples$date, rows_in_locs,
+                                       n_perm = 0, min_seg = min_seg) %>%
+    select(descriptor, full_last_pre = last_pre)
+
+  without_date <- function(dropped_date) {
+    rows <- rows_in_locs[samples$date[rows_in_locs] != dropped_date]
+    search_all_descriptors(D2_list, samples$date, rows, n_perm = 0, min_seg = min_seg) %>%
+      mutate(dropped = dropped_date)
+  }
+  # the last remaining date on or before the full-data break, once `dropped` is removed
+  expected_break <- function(dropped, full_last_pre) {
+    max(dates[dates != dropped & dates <= full_last_pre])
+  }
+
+  jack <- map(dates, without_date) %>%
+    list_rbind() %>%
+    left_join(full_break, by = "descriptor") %>%
+    mutate(expected_last_pre = as.Date(map2_dbl(dropped, full_last_pre, expected_break)),
+           same_break        = last_pre == expected_last_pre)
+
   jack_summary <- jack %>%
-    dplyr::group_by(.data$descriptor) %>%
-    dplyr::summarise(n_dropped = dplyr::n(), n_same = sum(.data$same_break),
-                     dropped_when_moved = paste(format(.data$dropped[!.data$same_break]), collapse = "; "),
-                     .groups = "drop")
+    group_by(descriptor) %>%
+    summarise(n_dropped          = n(),
+              n_same             = sum(same_break),
+              dropped_when_moved = paste(format(dropped[!same_break]), collapse = "; "),
+              .groups = "drop")
+
   list(bootstrap = boot_summary, bootstrap_freq = freq, jackknife = jack_summary)
 }

@@ -21,8 +21,7 @@ Depends: R (>= 4.1.0)
 Imports:
     dplyr (>= 1.1.0),
     magrittr,
-    purrr,
-    rlang,
+    purrr (>= 1.0.0),
     splines,
     stats,
     tibble,

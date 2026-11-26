@@ -29,29 +29,40 @@
 #' w_bio <- community_weights(shift_example$comm, by = "biomass", sizes = shift_example$sizes)
 community_weights <- function(comm, by = c("abundance", "biomass"),
                               transform = c("hellinger", "relative"), sizes = NULL) {
-  by <- match.arg(by)
+  by        <- match.arg(by)
   transform <- match.arg(transform)
   check_columns(comm, c("sample", "taxon", "abundance"), "comm")
-  x <- dplyr::select(comm, "sample", "taxon", "abundance")
 
+  amounts <- comm %>%
+    select(sample, taxon, abundance)
+
+  # Biomass weighting: the amount of each taxon is its abundance times its size
   if (by == "biomass") {
-    if (is.null(sizes)) stop("`sizes` is needed when by = \"biomass\".", call. = FALSE)
+    if (is.null(sizes)) {
+      stop("`sizes` is needed when by = \"biomass\".", call. = FALSE)
+    }
     check_columns(sizes, c("taxon", "size"), "sizes")
-    missing <- setdiff(unique(x$taxon), sizes$taxon)
-    if (length(missing)) stop("No size for: ", paste(missing, collapse = ", "), call. = FALSE)
-    x <- x %>%
-      dplyr::left_join(dplyr::select(sizes, "taxon", "size"), by = "taxon") %>%
-      dplyr::mutate(abundance = .data$abundance * .data$size) %>%
-      dplyr::select(-"size")
+    taxa_without_size <- setdiff(unique(amounts$taxon), sizes$taxon)
+    if (length(taxa_without_size) > 0) {
+      stop("No size for: ", paste(taxa_without_size, collapse = ", "), call. = FALSE)
+    }
+    amounts <- amounts %>%
+      left_join(select(sizes, taxon, size), by = "taxon") %>%
+      mutate(abundance = abundance * size) %>%
+      select(-size)
   }
 
-  out <- x %>%
-    dplyr::group_by(.data$sample) %>%
-    dplyr::mutate(w = .data$abundance / sum(.data$abundance)) %>%
-    dplyr::ungroup() %>%
-    dplyr::mutate(w = if (transform == "hellinger") sqrt(.data$w) else .data$w,
-                  w = dplyr::if_else(is.na(.data$w), 0, .data$w)) %>%   # a sample summing 0
-    dplyr::select("sample", "taxon", "w")
-  attr(out, "transform") <- transform
-  out
+  weights <- amounts %>%
+    # relative amount of each taxon within its sample
+    group_by(sample) %>%
+    mutate(w = abundance / sum(abundance)) %>%
+    ungroup() %>%
+    # Hellinger: square root of the relative amount
+    mutate(w = if (transform == "hellinger") sqrt(w) else w,
+           # a sample whose amounts sum to zero gives 0/0 = NaN; treat it as all zeros
+           w = if_else(is.na(w), 0, w)) %>%
+    select(sample, taxon, w)
+
+  attr(weights, "transform") <- transform
+  weights
 }

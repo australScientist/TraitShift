@@ -25,22 +25,30 @@ cwm <- function(weights, traits, binary = NULL) {
   check_columns(weights, c("sample", "taxon", "w"), "weights")
   check_columns(traits, "taxon", "traits")
   trait_names <- setdiff(names(traits), "taxon")
-  binary <- binary %||% trait_names[purrr::map_lgl(traits[trait_names],
-                                                   ~ all(stats::na.omit(.x) %in% c(0, 1)))]
-  if (length(setdiff(binary, trait_names))) stop("Unknown binary trait(s): ",
-    paste(setdiff(binary, trait_names), collapse = ", "), call. = FALSE)
-  out <- weights %>%
-    dplyr::left_join(
-      tidyr::pivot_longer(traits, -"taxon", names_to = "trait", values_to = "value"),
-      by = "taxon", relationship = "many-to-many") %>%
-    dplyr::filter(!is.na(.data$value)) %>%
-    dplyr::group_by(.data$sample, .data$trait) %>%
-    dplyr::summarise(value = stats::weighted.mean(.data$value, .data$w), .groups = "drop") %>%
-    tidyr::pivot_wider(names_from = "trait", values_from = "value") %>%
-    dplyr::arrange(.data$sample) %>%
-    dplyr::select("sample", dplyr::all_of(trait_names))
-  attr(out, "continuous") <- setdiff(trait_names, binary)
-  out
+
+  # By default, a trait is binary if all its known values are 0 or 1
+  is_zero_one <- function(values) all(stats::na.omit(values) %in% c(0, 1))
+  binary <- binary %||% trait_names[map_lgl(traits[trait_names], is_zero_one)]
+  unknown <- setdiff(binary, trait_names)
+  if (length(unknown) > 0) {
+    stop("Unknown binary trait(s): ", paste(unknown, collapse = ", "), call. = FALSE)
+  }
+
+  # One row per taxon and trait, so that the weighted mean can be computed with group_by()
+  traits_long <- traits %>%
+    pivot_longer(-taxon, names_to = "trait", values_to = "value")
+
+  cwm_tbl <- weights %>%
+    left_join(traits_long, by = "taxon", relationship = "many-to-many") %>%
+    filter(!is.na(value)) %>%                          # taxa without the trait are left out
+    group_by(sample, trait) %>%
+    summarise(value = stats::weighted.mean(value, w), .groups = "drop") %>%
+    pivot_wider(names_from = trait, values_from = value) %>%
+    arrange(sample) %>%
+    select(sample, all_of(trait_names))                # traits in their original order
+
+  attr(cwm_tbl, "continuous") <- setdiff(trait_names, binary)
+  cwm_tbl
 }
 
 #' Distance between samples in trait space (Gower)
@@ -63,10 +71,14 @@ cwm <- function(weights, traits, binary = NULL) {
 #' @export
 trait_distance <- function(cwm_tbl, continuous = attr(cwm_tbl, "continuous")) {
   check_columns(cwm_tbl, "sample", "cwm_tbl")
-  m <- cwm_tbl %>%
-    dplyr::mutate(dplyr::across(dplyr::all_of(continuous), ~ as.vector(scale(.x))))
-  d <- vegan::vegdist(dplyr::select(m, -"sample"), method = "gower", na.rm = TRUE)
-  attr(d, "Labels") <- as.character(m$sample)
+
+  standardized <- cwm_tbl %>%
+    mutate(across(all_of(continuous), ~ as.vector(scale(.x))))   # mean 0, sd 1
+
+  d <- standardized %>%
+    select(-sample) %>%
+    vegan::vegdist(method = "gower", na.rm = TRUE)
+  attr(d, "Labels") <- as.character(standardized$sample)
   d
 }
 
@@ -87,24 +99,34 @@ trait_distance <- function(cwm_tbl, continuous = attr(cwm_tbl, "continuous")) {
 taxa_distance <- function(weights, groups = NULL) {
   check_columns(weights, c("sample", "taxon", "w"), "weights")
   transform <- attr(weights, "transform") %||% "hellinger"
-  x <- dplyr::mutate(weights, rel = if (transform == "hellinger") .data$w^2 else .data$w)
+
+  # Go back to relative amounts (Hellinger weights are their square roots)
+  relative <- weights %>%
+    mutate(rel = if (transform == "hellinger") w^2 else w)
+
+  # Optionally pool taxa into groups (for example, classes) before computing distances
   if (!is.null(groups)) {
     check_columns(groups, c("taxon", "group"), "groups")
-    x <- x %>% dplyr::left_join(dplyr::select(groups, "taxon", "group"), by = "taxon") %>%
-      dplyr::mutate(taxon = .data$group)
+    relative <- relative %>%
+      left_join(select(groups, taxon, group), by = "taxon") %>%
+      mutate(taxon = group)
   }
-  m <- x %>%
-    dplyr::group_by(.data$sample, .data$taxon) %>%
-    dplyr::summarise(rel = sum(.data$rel), .groups = "drop") %>%
-    dplyr::group_by(.data$sample) %>%
-    dplyr::mutate(h = sqrt(.data$rel / sum(.data$rel))) %>%
-    dplyr::ungroup() %>%
-    dplyr::select("sample", "taxon", "h") %>%
-    tidyr::pivot_wider(names_from = "taxon", values_from = "h", values_fill = 0) %>%
-    dplyr::arrange(.data$sample)
-  d <- stats::dist(dplyr::select(m, -"sample"))
-  attr(d, "Labels") <- as.character(m$sample)
+
+  # Hellinger-transformed composition: one row per sample, one column per taxon (or group)
+  hellinger_wide <- relative %>%
+    group_by(sample, taxon) %>%
+    summarise(rel = sum(rel), .groups = "drop") %>%
+    group_by(sample) %>%
+    mutate(h = sqrt(rel / sum(rel))) %>%
+    ungroup() %>%
+    select(sample, taxon, h) %>%
+    pivot_wider(names_from = taxon, values_from = h, values_fill = 0) %>%
+    arrange(sample)
+
+  # Euclidean distance between Hellinger-transformed samples = Hellinger distance
+  d <- hellinger_wide %>%
+    select(-sample) %>%
+    stats::dist()
+  attr(d, "Labels") <- as.character(hellinger_wide$sample)
   d
 }
-
-`%||%` <- function(a, b) if (is.null(a)) b else a
