@@ -1,0 +1,38 @@
+Package: traitshift
+Title: Detect Abrupt Shifts in Community Composition and Functional Traits
+Version: 0.1.0
+Authors@R:
+    person("Guido", "Marconi", email = "your.email@example.com", role = c("aut", "cre"))
+Description: Tools to detect and test abrupt shifts in short, irregular
+    community monitoring records using taxonomic composition and
+    community-weighted mean traits. The package provides community weights
+    (abundance or biomass, Hellinger or relative), community-weighted means,
+    Gower and Hellinger distances, a change-point search based on the
+    two-group pseudo-F with a date-permutation null that includes the search,
+    a test of a step beyond a linear or flexible time trend, a trait
+    randomization null model, sampling-effort experiments with an a priori
+    detection window, uncertainty of the break date, and known-truth tests
+    by planting shifts into real series.
+License: MIT + file LICENSE
+Encoding: UTF-8
+Roxygen: list(markdown = TRUE)
+RoxygenNote: 7.3.1
+Depends: R (>= 4.1.0)
+Imports:
+    dplyr (>= 1.1.0),
+    magrittr,
+    purrr,
+    rlang,
+    splines,
+    stats,
+    tibble,
+    tidyr,
+    vegan,
+    permute
+Suggests:
+    knitr,
+    rmarkdown,
+    testthat (>= 3.0.0)
+VignetteBuilder: knitr
+Config/testthat/edition: 3
+LazyData: true

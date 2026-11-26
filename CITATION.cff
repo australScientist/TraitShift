@@ -1,0 +1,11 @@
+cff-version: 1.2.0
+message: "If you use traitshift, please cite the paper that describes the procedure and this software."
+title: "traitshift: Detect Abrupt Shifts in Community Composition and Functional Traits"
+authors:
+  - family-names: Marconi
+    given-names: Guido
+    affiliation: Universidad Nacional de Córdoba
+    # orcid: https://orcid.org/[[VERIFY]]
+version: 0.1.0
+license: MIT
+repository-code: "https://github.com/[[VERIFY: GitHub user]]/traitshift"

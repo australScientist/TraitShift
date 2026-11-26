@@ -1,0 +1,140 @@
+---
+title: "Detecting abrupt shifts with traitshift"
+output: rmarkdown::html_vignette
+vignette: >
+  %\VignetteIndexEntry{Detecting abrupt shifts with traitshift}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r, include = FALSE}
+knitr::opts_chunk$set(collapse = TRUE, comment = "#>")
+set.seed(2026)
+```
+
+This vignette walks through the full workflow on `shift_example`, a
+simulated record with a known abrupt shift after `r format(traitshift::shift_example$truth)`.
+The data are simulated so that the shift is linked to cell size: trait
+descriptors detect it more easily than taxonomic ones by construction. The
+point is the workflow, not that result. Permutation numbers are kept small so
+the vignette runs fast; use 999 or more in real analyses.
+
+```{r setup, message = FALSE}
+library(traitshift)
+library(dplyr)
+library(purrr)
+ex <- shift_example
+```
+
+## 1. Data
+
+Three long tibbles: abundances, sample information and traits (plus sizes if
+you want biomass weighting).
+
+```{r}
+ex$comm
+ex$samples
+ex$traits
+```
+
+`unit` is the sampling unit (for example, a site at a depth) and `location`
+groups units that are not independent (two depths of one site). If there is
+no `location`, each unit is its own location.
+
+## 2. Describe each sample
+
+Weights by abundance and by biomass, then community-weighted mean traits and
+distances. Keep descriptors in a named list to analyse them together.
+
+```{r}
+w_abund <- community_weights(ex$comm)
+w_bio   <- community_weights(ex$comm, by = "biomass", sizes = ex$sizes)
+
+d <- list(
+  traits_abundance = trait_distance(cwm(w_abund, ex$traits)),
+  traits_biomass   = trait_distance(cwm(w_bio, ex$traits)),
+  taxa_abundance   = taxa_distance(w_abund))
+```
+
+## 3. Find the break
+
+```{r}
+breaks <- imap_dfr(d, ~ detect_shift(.x, ex$samples, n_perm = 199) %>% mutate(descriptor = .y))
+breaks
+```
+
+`last_pre` and `first_post` bracket the break. The p-value comes from
+permuting whole dates and repeating the full search each time, so it accounts
+for having picked the best of many possible splits.
+
+## 4. Is it a step, or a drift?
+
+A significant break can also come from a gradual drift. Test the step beyond
+a linear trend and, more strictly, beyond a flexible spline trend.
+
+```{r}
+br <- breaks$last_pre[breaks$descriptor == "traits_abundance"]
+bind_rows(step_vs_trend(d$traits_abundance, ex$samples, br, "linear", n_perm = 199),
+          step_vs_trend(d$traits_abundance, ex$samples, br, "spline", n_perm = 199))
+```
+
+## 5. Do traits add information beyond taxonomy?
+
+Permute whole trait profiles among taxa and compare the observed R2 with the
+null.
+
+```{r}
+trait_null(w_abund, ex$traits, ex$samples, br, n_perm = 99)$summary
+```
+
+## 6. How much sampling effort is needed?
+
+Thin the data and count detections inside a window defined a priori (here,
+the year after the true change; in a real study, from a known disturbance).
+
+```{r}
+pw <- sampling_power(d, ex$samples, window = c(ex$truth - 30, ex$truth + 365),
+                     scenarios = default_scenarios()[c(1, 3, 5, 6), ],
+                     n_reps = 20, n_perm = 49)
+pw$summary
+```
+
+## 7. How certain is the date?
+
+```{r}
+bu <- break_uncertainty(d[1:2], ex$samples, n_boot = 99)
+bu$bootstrap
+bu$jackknife
+```
+
+## 8. Known-truth test: plant a shift in a real series
+
+Take a stretch without a shift (here, the dates after the true change), keep
+every sample at its date, and plant a step of known size towards another
+composition. Repeat for several sizes to find the smallest detectable shift.
+
+```{r}
+after_s <- ex$samples %>% filter(date > ex$truth)
+after_c <- ex$comm %>% filter(sample %in% after_s$sample)
+target  <- ex$comm %>% filter(!sample %in% after_s$sample) %>%
+  group_by(taxon) %>% summarise(abundance = mean(abundance))
+planted_date <- sort(unique(after_s$date))[7]
+
+map_dfr(c(0.1, 0.3, 0.5), function(a) {
+  pc <- plant_shift(after_c, after_s, target, alpha = a, after = planted_date)
+  dd <- trait_distance(cwm(community_weights(pc), ex$traits))
+  detect_shift(dd, after_s, n_perm = 99) %>%
+    mutate(alpha = a, hit = last_pre == planted_date)
+})
+```
+
+## Scope and limits
+
+The procedure was developed and tested on a single three-year phytoplankton
+record with one hydrological disturbance (Marconi et al., in preparation).
+In that record, only abundance-weighted traits separated planted steps from
+planted drifts cleanly; biomass-weighted descriptors were more sensitive but
+also responded to succession within a state. Permuting dates assumes they are
+exchangeable under the null, which temporal autocorrelation partly violates:
+check specificity on stretches without a shift before trusting detections in
+a new system.
